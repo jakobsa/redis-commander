@@ -1,0 +1,8 @@
+{
+  "all": true,
+  "include": ["lib/**/*.js", "lib/**/*.ts"],
+  "exclude": ["lib/types.ts"],
+  "exclude-after-remap": true,
+  "reporter": ["text", "html", "lcov", "json-summary"],
+  "reports-dir": "coverage"
+}

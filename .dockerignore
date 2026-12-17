@@ -6,7 +6,9 @@
 *.iml
 docker-compose.yml
 Dockerfile
-ecosystem.config.js
+packages/server/ecosystem.config.cjs
+playwright.config.js
+eslint.config.mjs
 helm-docs
 kubeval
 
@@ -16,8 +18,22 @@ kubeval
 .idea/
 .nyc_output/
 .s2i/
-dist/
+packages/server/dist/
+# tsc output, built inside the image (see Dockerfile)
+packages/server/build/
+packages/shared/dist/
+packages/client/dist/
+packages/server/client/
 k8s/
-node_modules/
-test/
-docs/coverage/
+**/node_modules/
+packages/*/test/
+packages/*/bench/
+e2e/
+test-results/
+playwright-report/
+tmp/
+**/coverage/
+packages/server/.c8rc.json
+
+# local config files with connections and passwords
+packages/server/config/local*.json

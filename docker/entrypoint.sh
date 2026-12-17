@@ -3,16 +3,16 @@
 # Runtime copies may contain credentials after environment substitution.
 umask 0077
 
-# auto write config file containing node_env to let config module automatically pick this up.
-# this file is evaluated nearly at the end of all files possible:
-# see https://github.com/lorenwest/node-config/wiki/Configuration-Files
-# this file only contains the connections to load, nothing else
-# to overwrite something else just place additional files beside this one inside config folder (e.g. local.json)
+# The connections of REDIS_HOSTS and of the REDIS_* / SENTINEL_* env vars are not written to a config file: the app
+# reads REDIS_HOSTS itself and gets the others as command line parameters, it keeps them in memory only (#602).
+# Other settings: place additional config files inside the config folder (e.g. local.json), see
+# https://github.com/node-config/node-config/wiki/Configuration-Files
 DEFAULT_CONFIG_DIR=${HOME}/config
 RUNTIME_CONFIG_DIR=${RUNTIME_CONFIG_DIR:-/tmp/redis-commander/config}
 
-# set default instance for node config ("docker") but allow overwriting via docker env vars
-NODE_APP_INSTANCE=${NODE_APP_INSTANCE:-docker}
+# default instance for node config ("docker", also set by the Dockerfile) but allow overwriting via docker env vars;
+# exported, so the config files "*-docker.json" (e.g. local-production-docker.json of the Helm chart) are loaded
+export NODE_APP_INSTANCE=${NODE_APP_INSTANCE:-docker}
 
 # when running in Kubernetes we need to wait a bit before exiting on SIGTERM
 # https://github.com/kubernetes/contrib/issues/1140#issuecomment-290836405
@@ -23,39 +23,37 @@ K8S_SIGTERM=${K8S_SIGTERM:-0}
 GRACE_PERIOD=6
 NODE=$(command -v node)
 
-# copy json config files from source to destination if destination does not already have them
+# copy all config files from source to destination, overwriting older copies so changes of the
+# image or of mounted files are picked up on every start. Files created by redis-commander itself
+# at runtime (e.g. connections added via web ui) exist only inside the destination and are kept.
 copyConfigFiles() {
     source_dir="$1"
     target_dir="$2"
-
-    if [ ! -d "${source_dir}" ]; then
-      return
-    fi
 
     if [ ! -r "${source_dir}" ] || [ ! -x "${source_dir}" ]; then
         echo "ERROR: Cannot read config directory '${source_dir}'." >&2
         exit 1
     fi
 
-    for json_conf in "${source_dir}"/*.json; do
-        [ -e "${json_conf}" ] || continue
-        target_conf="${target_dir}/$(basename "${json_conf}")"
-        if [ ! -e "${target_conf}" ]; then
-            if ! cp "${json_conf}" "${target_conf}"; then
-                echo "ERROR: Failed to copy config file '${json_conf}' to '${target_conf}'." >&2
-                exit 1
-            fi
+    for conf in "${source_dir}"/*; do
+        [ -f "${conf}" ] || continue
+        # Defaults supplement a custom config directory, never overwrite its settings.
+        if [ "${3:-}" = 'missing' ] && [ -e "${target_dir}/${conf##*/}" ]; then
+            continue
+        fi
+        if ! cp -f "${conf}" "${target_dir}/"; then
+            echo "ERROR: Failed to copy config file '${conf}' to '${target_dir}'." >&2
+            exit 1
         fi
     done
 }
-
 
 # resolve a writable config directory for runtime.
 # if read-only root filesystem is used this falls back to /tmp.
 resolveRuntimeConfigDir() {
     # node-config supports a list here; writing needs one deterministic path.
     source_dir=${NODE_CONFIG_DIR:-${DEFAULT_CONFIG_DIR}}
-    source_dir="$(echo "${source_dir}" | cut -d: -f1)"
+    source_dir=${source_dir%%:*}
     target_dir="${source_dir}"
 
     # Never substitute secrets in readable templates. Otherwise preserve writable
@@ -82,7 +80,7 @@ resolveRuntimeConfigDir() {
         copyConfigFiles "${source_dir}" "${target_dir}"
     fi
     if [ "${target_dir}" != "${DEFAULT_CONFIG_DIR}" ] && [ "${source_dir}" != "${DEFAULT_CONFIG_DIR}" ]; then
-        copyConfigFiles "${DEFAULT_CONFIG_DIR}" "${target_dir}"
+        copyConfigFiles "${DEFAULT_CONFIG_DIR}" "${target_dir}" missing
     fi
 
     export NODE_CONFIG_DIR="${target_dir}"
@@ -90,7 +88,6 @@ resolveRuntimeConfigDir() {
 }
 
 resolveRuntimeConfigDir
-CONFIG_FILE=${NODE_CONFIG_DIR}/local-${NODE_ENV}.json
 
 # this function checks all arguments given and outputs them. All parameter pairs where key is ending with "password"
 # are replaced with string "<set>" instead of real password (e.g. "--redis-password XYZ" => "--redis-password <set>")
@@ -113,131 +110,6 @@ parse_boolean() {
     return 1
   fi
 }
-
-writeDefaultConfigBeginning() {
-    echo "Creating custom redis-commander config '${CONFIG_FILE}'."
-
-    # =============== generate beginning of redis-commander config =============== #
-    cat > "${CONFIG_FILE}" <<EOF
-    {
-EOF
-    # ============= end generate beginning of redis-commander config ============= #
-}
-
-
-writeDefaultConfigEnd() {
-    # ================== generate end of redis-commander config ================== #
-    cat >> "${CONFIG_FILE}" <<EOF
-    }
-EOF
-    # ================ end generate end of redis-commander config ================ #
-}
-
-
-parseRedisHosts() {
-    writeDefaultConfigBeginning
-
-    # split REDIS_HOSTS on comma (,)
-    # local:localhost:6379,custom-label:my.hostname
-    #   -> local:localhost:6379 custom-label:my.hostname
-    redis_hosts_split="$(echo "${REDIS_HOSTS}" | sed "s/,/ /g")"
-
-    # get hosts count
-    num_redis_hosts="$(echo "${redis_hosts_split}" | wc -w)"
-
-    echo "Parsing $num_redis_hosts REDIS_HOSTS into custom redis-commander config '${CONFIG_FILE}'."
-
-    if [ "$num_redis_hosts" -gt 0 ]; then
-        cat >> "${CONFIG_FILE}" <<EOF
-    "connections": [
-EOF
-    fi
-
-    # =================== loop on redis hosts and generate config ================ #
-    # redis_host form should be
-    #   hostname
-    #     or
-    #   label:hostname
-    #     or
-    #   label:hostname:port
-    #     or
-    #   label:hostname:port:dbIndex
-    #     or
-    #   label:hostname:port:dbIndex:password
-    counter=0
-    for redis_host in ${redis_hosts_split}; do
-        counter=$((counter + 1))
-
-        # split redis_host on colon (:)
-        # local:localhost:6379
-        #   -> local localhost 6379
-        host_split="$(echo "${redis_host}" | sed "s/:/ /g")"
-
-        # get host param count
-        num_host_params="$(echo "${host_split}" | wc -w)"
-
-        label=''
-        host=''
-        port=''
-        db_index=''
-        password=''
-
-        if [ "${num_host_params}" -eq 1 ]; then
-            label=default
-            host="$(echo "${host_split}" | cut -d" " -f1)"
-        else
-            label="$(echo "${host_split}" | cut -d" " -f1)"
-            host="$(echo "${host_split}" | cut -d" " -f2)"
-        fi
-
-        [ "${num_host_params}" -lt 3 ] \
-            && port=6379 \
-            || port="$(echo "${host_split}" | cut -d" " -f3)"
-
-        [ "${num_host_params}" -lt 4 ] \
-            && db_index=0 \
-            || db_index="$(echo "${host_split}" | cut -d" " -f4)"
-
-
-        [ "${num_host_params}" -lt 5 ] \
-            && password='' \
-            || password="$(echo "${host_split}" | cut -d" " -f5)"
-
-        [ "${counter}" -eq "${num_redis_hosts}" ] \
-            && comma='' \
-            || comma=','
-
-        # generate host config
-        cat >> "${CONFIG_FILE}" <<EOF
-        {
-            "label":"${label}",
-            "host":"${host}",
-            "port":"${port}",
-            "password":"${password}",
-            "dbIndex":${db_index}
-        }${comma}
-EOF
-
-    done
-    # ================ end loop on redis hosts and generate config =============== #
-    if [ "$num_redis_hosts" -gt 0 ]; then
-        cat >> "${CONFIG_FILE}" <<EOF
-    ]
-EOF
-    fi
-
-    writeDefaultConfigEnd
-}
-
-# if REDIS_HOSTS is set parse it and create custom config
-[ -n "${REDIS_HOSTS}" ] && parseRedisHosts
-
-# Fallback - write default config if not supplied otherwise (already exists or written by
-# parsing REDIS_HOSTS env var)
-if [ ! -e "${CONFIG_FILE}" ]; then
-    writeDefaultConfigBeginning
-    writeDefaultConfigEnd
-fi
 
 # load HTTP password from a file (e.g. a Docker secret mounted in the container)
 HTTP_PASSWORD_FILE=${HTTP_PASSWORD_FILE:-/}

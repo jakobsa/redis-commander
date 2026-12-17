@@ -1,0 +1,136 @@
+name: Release
+
+# Push a version tag (e.g. v0.9.2) matching packages/server/package.json to publish a release:
+#   1. verify  - tag matches packages/server/package.json, tests pass, CHANGELOG has a section for the version
+#   2. docker  - build and push multi-arch images to ghcr.io (version, minor, major and latest tags)
+#   3. npm     - publish to npmjs.com with trusted publishing (OIDC, no token) and provenance
+#   4. release - create the GitHub Release with the CHANGELOG section as notes and the SBOM (CycloneDX) attached
+#   5. helm    - publish the Helm chart (ghcr.io OCI, release asset, helm repo index on gh-pages)
+# See docs/releasing.md.
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify
+    if: github.repository == 'joeferner/redis-commander'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    services:
+      redis:
+        image: redis
+        ports:
+          - 6379:6379
+    env:
+      REDIS_TEST_HOST: 127.0.0.1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - name: Check tag matches the version of the npm package (packages/server)
+        id: version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(node -p "require('./packages/server/package.json').version")"
+          if [[ "$TAG_VERSION" != "$PKG_VERSION" ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match packages/server/package.json version ${PKG_VERSION}"
+            exit 1
+          fi
+          echo "version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
+          if [[ "$PKG_VERSION" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check CHANGELOG has notes for this version
+        run: .github/scripts/changelog-notes.sh "${{ steps.version.outputs.version }}"
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  docker:
+    name: Docker
+    needs: verify
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker-publish.yml
+
+  npm:
+    name: npm
+    needs: [verify, docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # OIDC token for npm trusted publishing and provenance
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Use npm 11 (trusted publishing needs npm >= 11.5.1)
+        run: npm install --global npm@11
+      - run: npm ci
+      - name: Publish
+        run: |
+          if [[ "${{ needs.verify.outputs.prerelease }}" == "true" ]]; then
+            npm publish --workspace packages/server --tag next
+          else
+            npm publish --workspace packages/server
+          fi
+
+  release:
+    name: GitHub Release
+    needs: [verify, npm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Generate the SBOM of the npm package (CycloneDX, runtime dependencies)
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          npm run sbom
+          mv sbom.cdx.json "redis-commander-${VERSION}.cdx.json"
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          .github/scripts/changelog-notes.sh "$VERSION" > notes.md
+          args=(--title "v${VERSION}" --notes-file notes.md --verify-tag)
+          if [[ "${{ needs.verify.outputs.prerelease }}" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${args[@]}" "redis-commander-${VERSION}.cdx.json"
+
+  helm:
+    name: Helm chart
+    needs: [verify, release]
+    permissions:
+      contents: write
+      packages: write
+    uses: ./.github/workflows/helm-publish.yml
+    with:
+      tag: ${{ github.ref_name }}

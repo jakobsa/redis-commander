@@ -1,0 +1,6 @@
+{
+  // the web client: src/ runs in the browser (tsconfig.app.json), vite.config.ts in Node.js
+  // (tsconfig.node.json); Vite bundles, tsc only type checks
+  "files": [],
+  "references": [{ "path": "./tsconfig.app.json" }, { "path": "./tsconfig.node.json" }]
+}
