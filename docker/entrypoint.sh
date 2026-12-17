@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 
-# switch to more secure file umask before everything else...
-umask 0027
+# Runtime copies may contain credentials after environment substitution.
+umask 0077
 
 # auto write config file containing node_env to let config module automatically pick this up.
 # this file is evaluated nearly at the end of all files possible:
@@ -32,11 +32,19 @@ copyConfigFiles() {
       return
     fi
 
+    if [ ! -r "${source_dir}" ] || [ ! -x "${source_dir}" ]; then
+        echo "ERROR: Cannot read config directory '${source_dir}'." >&2
+        exit 1
+    fi
+
     for json_conf in "${source_dir}"/*.json; do
         [ -e "${json_conf}" ] || continue
         target_conf="${target_dir}/$(basename "${json_conf}")"
         if [ ! -e "${target_conf}" ]; then
-            cp "${json_conf}" "${target_conf}"
+            if ! cp "${json_conf}" "${target_conf}"; then
+                echo "ERROR: Failed to copy config file '${json_conf}' to '${target_conf}'." >&2
+                exit 1
+            fi
         fi
     done
 }
@@ -50,10 +58,13 @@ resolveRuntimeConfigDir() {
     source_dir="$(echo "${source_dir}" | cut -d: -f1)"
     target_dir="${source_dir}"
 
-    # Use a real write probe rather than [ -w ] because permission bits can
-    # show writable even when the underlying filesystem is read-only.
+    # Never substitute secrets in readable templates. Otherwise preserve writable
+    # connection mounts, probing the directory for read-only filesystems too.
+    connections_file="${source_dir}/local-${NODE_ENV}.json"
     _probe="${target_dir}/.write-probe-$$"
-    if ! touch "${_probe}" 2>/dev/null; then
+    if [ -n "${REPLACE_CONFIG_ENV}" ] ||
+       { [ -e "${connections_file}" ] && [ ! -w "${connections_file}" ]; } ||
+       ! touch "${_probe}" 2>/dev/null; then
         target_dir="${RUNTIME_CONFIG_DIR}"
     else
         rm -f "${_probe}"
@@ -414,7 +425,15 @@ if [ -n "$REPLACE_CONFIG_ENV" ]; then
             [ -e "$json_conf" ] || continue
             if [ "$json_conf" != "${NODE_CONFIG_DIR}/custom-environment-variables.json" ]; then
               if grep -q "$env_var" "$json_conf"; then
-                jq --arg var_name "$env_var" --arg new_value "$(printenv "$env_var")" -f "$(dirname "$0")/replace-var-filter.jq" "$json_conf" | sponge "$json_conf"
+                # Write beside the runtime copy: /tmp itself may be read-only.
+                tmp_conf=$(mktemp "${NODE_CONFIG_DIR}/.replace.XXXXXX") || exit 1
+                if ! jq --arg var_name "$env_var" --arg new_value "$(printenv "$env_var")" \
+                    -f "$(dirname "$0")/replace-var-filter.jq" "$json_conf" > "$tmp_conf" ||
+                   ! mv "$tmp_conf" "$json_conf"; then
+                    rm -f "$tmp_conf"
+                    echo "ERROR: Failed to update config file '${json_conf}'." >&2
+                    exit 1
+                fi
               fi
             fi
         done
