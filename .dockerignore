@@ -34,6 +34,3 @@ playwright-report/
 tmp/
 **/coverage/
 packages/server/.c8rc.json
-
-# local config files with connections and passwords
-packages/server/config/local*.json
